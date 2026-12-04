@@ -19,7 +19,7 @@
 {% for v in rows %}
   <a class="tile" href="{{ url_for('video', vid=v.id) }}">
     <div class="thumb">
-      {% if v.output or v.source %}<img loading="lazy" src="{{ url_for('thumb', vid=v.id) }}?v={{ v.version }}" alt="">{% endif %}
+      {% if v.thumb %}<img loading="lazy" src="{{ url_for('thumb', vid=v.id) }}?v={{ v.version }}" alt="">{% endif %}
       <span class="badge s-{{ v.status }}">{{ statuses[v.status] }}</span>
     </div>
     <div class="meta">
