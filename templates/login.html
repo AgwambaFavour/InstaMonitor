@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Log in · InstaMonitor{% endblock %}
+{% block body %}
+<form class="card login" method="post">
+  <h1>Log in</h1>
+  <label>Password <input type="password" name="password" autofocus autocomplete="current-password" required></label>
+  <button class="primary">Log in</button>
+</form>
+{% endblock %}
