@@ -1,0 +1,180 @@
+{% extends "base.html" %}
+{% block title %}@{{ v.account }} · InstaMonitor{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('index', tab='queue' if v.status in ('queued','processing','failed') else v.status) }}">← Back</a>
+
+<div class="head">
+  <h1>@{{ v.account }}</h1>
+  <span class="badge s-{{ v.status }}" id="status">{{ statuses[v.status] }}</span>
+</div>
+<p class="muted small">{{ v.name }}{% if v.version %} · version {{ v.version }}{% endif %}</p>
+
+{% if v.status in ('queued', 'processing') %}
+  <div class="card notice" id="progress">
+    {% if v.status == 'processing' %}Processing now. This page refreshes when it's done.
+    {% else %}Waiting in the queue. This page refreshes when it's done.{% endif %}
+  </div>
+{% endif %}
+{% if v.status == 'failed' %}<div class="card error">Processing failed: {{ v.error }}</div>{% endif %}
+
+{% if v.output or v.source %}
+<div class="player">
+  <video id="player" controls playsinline preload="metadata" src="{{ url_for('media', vid=v.id) }}?v={{ v.version }}"></video>
+  {% if v.output and v.source %}
+  <div class="toggle">
+    <button type="button" class="chip on" data-src="{{ url_for('media', vid=v.id) }}?v={{ v.version }}">Processed</button>
+    <button type="button" class="chip" data-src="{{ url_for('media', vid=v.id, original=1) }}">Original</button>
+  </div>
+  {% elif not v.output %}<p class="muted small">Showing the original download; it hasn't been processed yet.</p>{% endif %}
+</div>
+{% endif %}
+
+{% if v.status == 'new' %}
+  <form method="post" action="{{ url_for('process', vid=v.id) }}"><button class="primary wide">Process this video</button></form>
+{% endif %}
+
+{% if v.output and v.status not in ('queued', 'processing') %}
+<section class="actions">
+  <button type="button" class="primary" id="share" data-url="{{ url_for('media', vid=v.id) }}?v={{ v.version }}"
+          data-name="{{ v.account }}_{{ v.name }}">Share / Post to Instagram</button>
+  <a class="button" href="{{ url_for('media', vid=v.id, dl=1) }}">Download</a>
+  {% if v.status == 'review' %}
+  <form method="post" action="{{ url_for('set_status', vid=v.id) }}"><input type="hidden" name="status" value="approved"><button class="ok">Approve</button></form>
+  {% elif v.status == 'approved' %}
+  <form method="post" action="{{ url_for('set_status', vid=v.id) }}"><input type="hidden" name="status" value="posted"><button class="ok">Mark as posted</button></form>
+  {% endif %}
+  {% if v.status in ('approved', 'posted') %}
+  <form method="post" action="{{ url_for('set_status', vid=v.id) }}"><input type="hidden" name="status" value="review"><button>Back to review</button></form>
+  {% endif %}
+</section>
+<p class="muted small" id="share-hint"></p>
+
+<section class="card">
+  <h2>Instagram caption</h2>
+  <form method="post" action="{{ url_for('save_caption', vid=v.id) }}">
+    <textarea name="ig_caption" id="ig_caption" rows="5" placeholder="Caption to paste into Instagram">{{ v.ig_caption }}</textarea>
+    <div class="row">
+      <button type="button" id="copy">Copy caption</button>
+      <button>Save</button>
+    </div>
+  </form>
+  <p class="muted small">Instagram doesn't take a caption from the share sheet, so copy it first and paste it there.</p>
+</section>
+{% endif %}
+
+{% if v.source and v.status not in ('queued', 'processing', 'new') %}
+<details class="card" {% if v.status in ('review','failed') %}open{% endif %}>
+  <summary><h2>Send back for changes</h2></summary>
+  <form method="post" action="{{ url_for('send_back', vid=v.id) }}" class="stack">
+    {% if captions %}
+      <p class="muted small">On-screen captions found. Edit any of them to use your own words. Leave one as it is to keep it.</p>
+      {% for c in captions %}
+      <label>Caption {{ loop.index }} <span class="muted small">(original: “{{ c.original }}”)</span>
+        <textarea name="caption" rows="2">{{ overrides.captions[loop.index0] if overrides.captions and overrides.captions[loop.index0] else c.new }}</textarea>
+      </label>
+      {% endfor %}
+    {% else %}
+      <p class="muted small">No on-screen caption was found the last time it ran.</p>
+    {% endif %}
+    <div class="two">
+      <label>Reword captions
+        <select name="reword">
+          <option value="">Default ({{ cfg.pipeline.reword or 'claude' }})</option>
+          <option value="claude" {{ 'selected' if overrides.reword == 'claude' }}>Reword with Claude</option>
+          <option value="none" {{ 'selected' if overrides.reword == 'none' }}>Keep original wording</option>
+        </select>
+      </label>
+      <label>Censoring
+        <select name="censor">
+          <option value="">Default ({{ 'on' if cfg.censor.enabled else 'off' }})</option>
+          <option value="on" {{ 'selected' if overrides.censor_enabled == true }}>On</option>
+          <option value="off" {{ 'selected' if overrides.censor_enabled == false }}>Off</option>
+        </select>
+      </label>
+    </div>
+    <label>Also censor these words <span class="muted small">(comma separated)</span>
+      <input name="extra_censor_words" value="{{ (overrides.extra_censor_words or []) | join(', ') }}" placeholder="e.g. promo code, somebrand">
+    </label>
+    <div class="two">
+      <label>Caption text size <span class="muted small">(default {{ cfg.pipeline.caption_scale or 0.8 }})</span>
+        <input name="caption_scale" type="number" step="0.05" min="0.3" max="2" value="{{ overrides.caption_scale or '' }}">
+      </label>
+      <label>Watermark text
+        <input name="watermark_text" value="{{ overrides.watermark_text or '' }}" placeholder="{{ cfg.pipeline.watermark_text or 'none' }}">
+      </label>
+    </div>
+    <label>Note to yourself <span class="muted small">(kept in the history; doesn't change the video)</span>
+      <input name="note" placeholder="What needed fixing?">
+    </label>
+    <button class="primary">Send back to queue</button>
+  </form>
+</details>
+{% endif %}
+
+{% if censored %}
+<section class="card">
+  <h2>Covered in the last run</h2>
+  <ul class="plain small">{% for r in censored %}<li>{{ r.kind }} “{{ r.label }}” · {{ r.start }}s–{{ r.end }}s</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+{% if v.notes %}
+<section class="card"><h2>History</h2><pre class="notes">{{ v.notes }}</pre></section>
+{% endif %}
+
+<script>
+document.querySelectorAll('.toggle .chip').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.toggle .chip').forEach(x => x.classList.toggle('on', x === b));
+  const p = document.getElementById('player'); const t = p.currentTime;
+  p.src = b.dataset.src; p.currentTime = t; p.play();
+});
+
+const copy = document.getElementById('copy');
+if (copy) copy.onclick = async () => {
+  const t = document.getElementById('ig_caption');
+  try { await navigator.clipboard.writeText(t.value); }
+  catch { t.select(); document.execCommand('copy'); }
+  copy.textContent = 'Copied'; setTimeout(() => copy.textContent = 'Copy caption', 1500);
+};
+
+// Share the video file through the phone's share sheet (Instagram, Save video, ...).
+// Needs HTTPS on most phones; otherwise it falls back to a download.
+const share = document.getElementById('share');
+let file = null;
+if (share) share.onclick = async () => {
+  const hint = document.getElementById('share-hint');
+  if (!window.isSecureContext || !navigator.canShare) {
+    hint.textContent = 'Sharing needs a secure (https) link. Downloading instead; then post it from your gallery.';
+    location.href = share.dataset.url + '&dl=1'; return;
+  }
+  try {
+    if (!file) {
+      share.textContent = 'Preparing…'; share.disabled = true;
+      const blob = await (await fetch(share.dataset.url)).blob();
+      file = new File([blob], share.dataset.name, {type: 'video/mp4'});
+      share.disabled = false;
+    }
+    if (!navigator.canShare({files: [file]})) throw new Error('unsupported');
+    await navigator.share({files: [file]});
+    share.textContent = 'Share / Post to Instagram';
+  } catch (e) {
+    share.disabled = false;
+    if (e.name === 'AbortError') { share.textContent = 'Share / Post to Instagram'; return; }
+    if (e.name === 'NotAllowedError') { share.textContent = 'Ready: tap again to share'; return; }
+    hint.textContent = 'This browser cannot share video files. Downloading instead.';
+    location.href = share.dataset.url + '&dl=1';
+  }
+};
+
+{% if v.status in ('queued', 'processing') %}
+setInterval(async () => {
+  const r = await fetch('{{ url_for("api_video", vid=v.id) }}');
+  if (!r.ok) return;
+  const s = await r.json();
+  if (s.status !== '{{ v.status }}') location.reload();
+  else if (s.status === 'queued') document.getElementById('progress').textContent =
+    s.ahead ? `Waiting in the queue: ${s.ahead} ahead of it. This page refreshes when it's done.` : 'Next in the queue.';
+}, 4000);
+{% endif %}
+</script>
+{% endblock %}

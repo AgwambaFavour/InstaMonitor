@@ -327,26 +327,60 @@ def send_telegram(video, caption):
 
 # ---------------------------------------------------------------- entry points
 
-def process_video(video, account, cfg, post_caption="", send=True):
+def apply_overrides(cfg, overrides):
+    """Return a copy of cfg with per-video changes from the web app applied."""
+    cfg = json.loads(json.dumps(cfg))
+    o = overrides or {}
+    p = cfg.setdefault("pipeline", {})
+    c = cfg.setdefault("censor", {})
+    if o.get("reword") in ("claude", "none"):
+        p["reword"] = o["reword"]
+    if o.get("caption_scale"):
+        p["caption_scale"] = float(o["caption_scale"])
+    if "watermark_text" in o and o["watermark_text"] is not None:
+        p["watermark_text"] = o["watermark_text"]
+    if "censor_enabled" in o and o["censor_enabled"] is not None:
+        c["enabled"] = bool(o["censor_enabled"])
+    extra = [w for w in o.get("extra_censor_words", []) if w.strip()]
+    if extra:
+        c["words"] = list(c.get("words", [])) + extra
+    return cfg
+
+
+def process_video(video, account, cfg, post_caption="", send=True, overrides=None, out=None, report=None):
+    """overrides: per-video changes (see apply_overrides; "captions" replaces the new text
+    of each caption block in order). out: output path. report: dict filled with what was found."""
+    overrides = overrides or {}
+    cfg = apply_overrides(cfg, overrides)
     s = settings(cfg)
     video = Path(video)
     out_dir = BASE / s["output_dir"] / account
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / video.name
+    out = Path(out) if out else out_dir / video.name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    typed = overrides.get("captions") or []
+    if report is None:
+        report = {}
 
     with tempfile.TemporaryDirectory() as tmp:
         frames = sample_frames(video, s["sample_frames"], tmp)
         blocks, protected = analyse(frames, account, s["protected_terms"], censor.active_terms(cfg, account))
-        new_texts = []
-        for b in blocks:
+        new_texts, report["captions"] = [], []
+        for i, b in enumerate(blocks):
             old = block_text(b)
-            new = censor.censor_text(reword(old, s["reword"]), cfg, account)
+            if i < len(typed) and typed[i] and typed[i].strip():
+                new = typed[i].strip()  # typed by hand in the web app: use as-is
+            else:
+                new = censor.censor_text(reword(old, s["reword"]), cfg, account)
             log.info("[%s] %s: caption %r -> %r", account, video.name, old, new)
             new_texts.append(new)
+            report["captions"].append({"original": old, "new": new})
         new_text = " ".join(new_texts)
         log.info("[%s] %s: %d caption block(s), %d protected text box(es) kept",
                  account, video.name, len(blocks), len(protected))
         regions = censor.find(video, account, cfg, tmp)
+        report["censored"] = [{"kind": r["kind"], "label": r["label"],
+                               "start": round(r["start"], 1), "end": round(r["end"], 1)} for r in regions]
         for r in regions:
             log.info("[%s] censor %s %r at %s, %.1fs-%.1fs", account, r["kind"], r["label"],
                      r["box"], r["start"], r["end"])

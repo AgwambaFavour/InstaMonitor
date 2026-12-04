@@ -7,3 +7,5 @@ session-*
 secrets.json
 processed/
 state.json
+webapp.db*
+.webcache/

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block body %}
+<nav class="tabs">
+  {% for key, label, n in tabs %}
+  <a href="{{ url_for('index', tab=key) }}" class="{{ 'on' if tab == key }}">{{ label }}{% if n %} <span class="count">{{ n }}</span>{% endif %}</a>
+  {% endfor %}
+</nav>
+
+{% if not rows %}
+  <p class="empty">
+  {% if tab == 'review' %}Nothing waiting for review. Processed videos show up here.
+  {% elif tab == 'queue' %}The queue is empty.
+  {% elif tab == 'new' %}No unprocessed downloads.
+  {% else %}Nothing here yet.{% endif %}
+  </p>
+{% endif %}
+
+<div class="grid">
+{% for v in rows %}
+  <a class="tile" href="{{ url_for('video', vid=v.id) }}">
+    <div class="thumb">
+      {% if v.output or v.source %}<img loading="lazy" src="{{ url_for('thumb', vid=v.id) }}?v={{ v.version }}" alt="">{% endif %}
+      <span class="badge s-{{ v.status }}">{{ statuses[v.status] }}</span>
+    </div>
+    <div class="meta">
+      <strong>@{{ v.account }}</strong>
+      <span class="muted">{{ v.created | ago }}{% if v.version > 1 %} · v{{ v.version }}{% endif %}</span>
+    </div>
+  </a>
+{% endfor %}
+</div>
+{% if tab == 'queue' and rows %}<script>setTimeout(() => location.reload(), 8000)</script>{% endif %}
+{% endblock %}
