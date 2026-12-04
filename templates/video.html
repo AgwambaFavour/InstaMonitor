@@ -15,17 +15,18 @@
     {% else %}Waiting in the queue. This page refreshes when it's done.{% endif %}
   </div>
 {% endif %}
-{% if v.status == 'failed' %}<div class="card error">Processing failed: {{ v.error }}</div>{% endif %}
+{% if v.status == 'failed' %}<div class="card error">Processing failed: {{ v.error }}</div>
+{% elif v.error %}<div class="card notice">{{ v.error }}</div>{% endif %}
 
-{% if v.output or v.source %}
+{% if playable %}
 <div class="player">
   <video id="player" controls playsinline preload="metadata" src="{{ url_for('media', vid=v.id) }}?v={{ v.version }}"></video>
-  {% if v.output and v.source %}
+  {% if has_original and (v.remote or v.output) %}
   <div class="toggle">
     <button type="button" class="chip on" data-src="{{ url_for('media', vid=v.id) }}?v={{ v.version }}">Processed</button>
     <button type="button" class="chip" data-src="{{ url_for('media', vid=v.id, original=1) }}">Original</button>
   </div>
-  {% elif not v.output %}<p class="muted small">Showing the original download; it hasn't been processed yet.</p>{% endif %}
+  {% elif not (v.remote or v.output) %}<p class="muted small">Showing the original download; it hasn't been processed yet.</p>{% endif %}
 </div>
 {% endif %}
 
@@ -33,7 +34,7 @@
   <form method="post" action="{{ url_for('process', vid=v.id) }}"><button class="primary wide">Process this video</button></form>
 {% endif %}
 
-{% if v.output and v.status not in ('queued', 'processing') %}
+{% if (v.remote or v.output) and v.status not in ('queued', 'processing') %}
 <section class="actions">
   <button type="button" class="primary" id="share" data-url="{{ url_for('media', vid=v.id) }}?v={{ v.version }}"
           data-name="{{ v.account }}_{{ v.name }}">Share / Post to Instagram</button>
@@ -47,7 +48,7 @@
   <form method="post" action="{{ url_for('set_status', vid=v.id) }}"><input type="hidden" name="status" value="review"><button>Back to review</button></form>
   {% endif %}
 </section>
-<p class="muted small" id="share-hint"></p>
+<p class="muted small" id="share-hint">{% if v.kept and not v.source %}Kept. The original download was deleted to save space, so this video can't be sent back for changes any more.{% elif delete_originals and v.source and not v.kept %}Downloading or sharing keeps this video and deletes the original download, so it can't be sent back for changes after that.{% endif %}</p>
 
 <section class="card">
   <h2>Instagram caption</h2>
@@ -157,6 +158,7 @@ if (share) share.onclick = async () => {
     if (!navigator.canShare({files: [file]})) throw new Error('unsupported');
     await navigator.share({files: [file]});
     share.textContent = 'Share / Post to Instagram';
+    fetch('{{ url_for("kept", vid=v.id) }}', {method: 'POST'});
   } catch (e) {
     share.disabled = false;
     if (e.name === 'AbortError') { share.textContent = 'Share / Post to Instagram'; return; }

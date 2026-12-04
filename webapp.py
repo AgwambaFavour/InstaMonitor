@@ -6,7 +6,12 @@
     (your own caption text, reword on/off, extra words to censor, ...).
   - New downloads that were never processed can be queued from here too.
 
-Run:   python webapp.py            (or start-webapp.bat)
+Records live in Supabase Postgres and processed videos in Supabase Storage (see store.py),
+so this website only needs Supabase. The work that needs this PC (processing, uploads,
+deleting originals) is in worker.py.
+
+Run:   python webapp.py              website + worker (on this PC; or start-webapp.bat)
+       python webapp.py --web-only   website only (when the worker runs elsewhere)
 Open:  http://localhost:8000 on this PC, or http://<this PC's IP>:8000 on your phone
        (same Wi-Fi). The password is WEB_PASSWORD in secrets.json; one is generated
        and printed on first start if you have not set it.
@@ -14,12 +19,9 @@ Open:  http://localhost:8000 on this PC, or http://<this PC's IP>:8000 on your p
 import json
 import logging
 import os
-import queue
 import re
 import secrets as pysecrets
 import socket
-import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -30,11 +32,11 @@ from pathlib import Path
 from flask import (Flask, abort, flash, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
+import store
+
 BASE = Path(__file__).resolve().parent
 CONFIG_FILE = BASE / "config.json"
 SECRETS_FILE = BASE / "secrets.json"
-DB_FILE = BASE / "webapp.db"
-CACHE_DIR = BASE / ".webcache"
 PORT = int(os.environ.get("WEB_PORT", "8000"))
 
 logging.basicConfig(
@@ -42,12 +44,8 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-7s %(message)s",
     handlers=[logging.FileHandler(BASE / "webapp.log", encoding="utf-8"), logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("monitor")  # same logger name the pipeline writes to
+log = logging.getLogger("monitor")
 
-import censor  # noqa: E402  (after logging is set up)
-import pipeline  # noqa: E402
-
-VERSIONED = re.compile(r"\.v\d+$")  # files this app writes: <stem>.v3.mp4
 STATUSES = {
     "review": "To review",
     "queued": "In queue",
@@ -57,20 +55,19 @@ STATUSES = {
     "approved": "Approved",
     "posted": "Posted",
 }
+PIPELINE_DEFAULTS = {"reword": "claude", "caption_scale": 0.8, "watermark_text": ""}
 
 
 # ---------------------------------------------------------------- secrets / config
 
-def load_secrets():
-    try:
-        return json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
 def ensure_web_secrets():
-    """Make sure secrets.json has a login password and a session key."""
-    data = load_secrets()
+    """Make sure there is a login password and a session key."""
+    if os.environ.get("WEB_PASSWORD") and os.environ.get("WEB_SECRET_KEY"):
+        return os.environ["WEB_PASSWORD"], os.environ["WEB_SECRET_KEY"]
+    try:
+        data = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        data = {}
     changed = False
     if not (os.environ.get("WEB_PASSWORD") or data.get("WEB_PASSWORD")):
         data["WEB_PASSWORD"] = pysecrets.token_urlsafe(9)
@@ -82,169 +79,16 @@ def ensure_web_secrets():
         changed = True
     if changed:
         SECRETS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return os.environ.get("WEB_PASSWORD") or data["WEB_PASSWORD"], data["WEB_SECRET_KEY"]
+    return (os.environ.get("WEB_PASSWORD") or data["WEB_PASSWORD"],
+            os.environ.get("WEB_SECRET_KEY") or data["WEB_SECRET_KEY"])
 
 
 def load_cfg():
     return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
 
 
-# ---------------------------------------------------------------- database
-
-def db():
-    con = sqlite3.connect(DB_FILE, timeout=30)
-    con.row_factory = sqlite3.Row
-    return con
-
-
-def init_db():
-    with db() as con:
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS videos (
-                id INTEGER PRIMARY KEY,
-                account TEXT NOT NULL,
-                name TEXT NOT NULL,
-                source TEXT,
-                output TEXT,
-                status TEXT NOT NULL,
-                version INTEGER NOT NULL DEFAULT 0,
-                captions TEXT DEFAULT '[]',
-                censored TEXT DEFAULT '[]',
-                overrides TEXT DEFAULT '{}',
-                notes TEXT DEFAULT '',
-                post_caption TEXT DEFAULT '',
-                ig_caption TEXT DEFAULT '',
-                error TEXT DEFAULT '',
-                created REAL NOT NULL,
-                updated REAL NOT NULL,
-                UNIQUE(account, name)
-            )""")
-
-
-def get_video(vid):
-    with db() as con:
-        return con.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
-
-
-def update_video(vid, **fields):
-    fields["updated"] = time.time()
-    cols = ", ".join(f"{k}=?" for k in fields)
-    with db() as con:
-        con.execute(f"UPDATE videos SET {cols} WHERE id=?", (*fields.values(), vid))
-
-
-def rel(path):
-    return str(Path(path).resolve().relative_to(BASE)).replace("\\", "/")
-
-
-def scan():
-    """Pick up videos the monitor downloaded or processed since the last look."""
-    cfg = load_cfg()
-    dl_dir = BASE / cfg.get("download_dir", "downloads")
-    out_dir = BASE / pipeline.settings(cfg)["output_dir"]
-    found = {}
-    for path in dl_dir.glob("*/*.mp4"):
-        found.setdefault((path.parent.name, path.name), {})["source"] = path
-    for path in out_dir.glob("*/*.mp4"):
-        if not VERSIONED.search(path.stem):
-            found.setdefault((path.parent.name, path.name), {})["output"] = path
-    now = time.time()
-    with db() as con:
-        known = {(r["account"], r["name"]): r for r in con.execute("SELECT * FROM videos")}
-        for (account, name), paths in found.items():
-            src, out = paths.get("source"), paths.get("output")
-            row = known.get((account, name))
-            if row is None:
-                caption = ""
-                if src:
-                    txt = src.with_suffix(".txt")
-                    if txt.exists():
-                        caption = txt.read_text(encoding="utf-8", errors="replace").strip()
-                con.execute(
-                    "INSERT INTO videos (account, name, source, output, status, version, post_caption, created, updated)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
-                    (account, name, rel(src) if src else None, rel(out) if out else None,
-                     "review" if out else "new", 1 if out else 0, caption,
-                     (src or out).stat().st_mtime, now))
-            elif out and not row["output"]:
-                # The monitor processed something we only knew as a download.
-                con.execute("UPDATE videos SET output=?, status='review', version=1, updated=? WHERE id=?",
-                            (rel(out), now, row["id"]))
-
-
-# ---------------------------------------------------------------- processing queue
-
-jobs = queue.Queue()
-
-
-def enqueue(vid):
-    update_video(vid, status="queued", error="")
-    jobs.put(vid)
-
-
-def make_ig_caption(row, cfg):
-    s = pipeline.settings(cfg)
-    text = row["post_caption"] or " ".join(c["new"] for c in json.loads(row["captions"] or "[]"))
-    if row["post_caption"]:
-        text = pipeline.reword(text, s["reword"])
-    text = censor.censor_text(text, cfg, row["account"])
-    if not censor.credit_removal_allowed(cfg, row["account"]):
-        text = f"{text}\n\nSource: @{row['account']}".strip()
-    return text
-
-
-def run_job(vid):
-    row = get_video(vid)
-    if not row or row["status"] != "queued":
-        return
-    if not row["source"] or not (BASE / row["source"]).exists():
-        update_video(vid, status="failed", error="The original download is missing, so it can't be reprocessed.")
-        return
-    update_video(vid, status="processing")
-    try:
-        cfg = load_cfg()
-        overrides = json.loads(row["overrides"] or "{}")
-        version = row["version"] + 1
-        out_dir = BASE / pipeline.settings(cfg)["output_dir"] / row["account"]
-        out = out_dir / f"{Path(row['name']).stem}.v{version}.mp4"
-        report = {}
-        log.info("[%s] web: processing %s (version %d)", row["account"], row["name"], version)
-        pipeline.process_video(BASE / row["source"], row["account"], cfg, send=False,
-                               overrides=overrides, out=out, report=report)
-        old = row["output"]
-        update_video(vid, status="review", output=rel(out), version=version,
-                     captions=json.dumps(report.get("captions", [])),
-                     censored=json.dumps(report.get("censored", [])))
-        if not row["ig_caption"]:
-            row = get_video(vid)
-            update_video(vid, ig_caption=make_ig_caption(row, pipeline.apply_overrides(cfg, overrides)))
-        if old and VERSIONED.search(Path(old).stem):  # keep monitor output, drop our older versions
-            try:
-                (BASE / old).unlink()
-            except OSError:
-                pass
-        log.info("[%s] web: %s ready for review", row["account"], out.name)
-    except Exception as e:
-        log.exception("[%s] web: processing %s failed", row["account"], row["name"])
-        update_video(vid, status="failed", error=f"{type(e).__name__}: {e}")
-
-
-def worker():
-    while True:
-        vid = jobs.get()
-        try:
-            run_job(vid)
-        except Exception:
-            log.exception("web worker error")
-
-
-def restart_pending():
-    with db() as con:
-        ids = [r["id"] for r in con.execute(
-            "SELECT id FROM videos WHERE status IN ('queued','processing') ORDER BY updated")]
-    for vid in ids:
-        enqueue(vid)
+def delete_originals_enabled(cfg=None):
+    return (cfg or load_cfg()).get("webapp", {}).get("delete_original_after_download", True)
 
 
 # ---------------------------------------------------------------- web
@@ -267,10 +111,19 @@ def login_required(fn):
 
 
 def row_or_404(vid):
-    row = get_video(vid)
+    row = store.get_video(vid)
     if row is None:
         abort(404)
     return row
+
+
+def local_file(path):
+    """A file on this PC, if the website happens to run here."""
+    return BASE / path if path and (BASE / path).exists() else None
+
+
+def enqueue(vid):
+    store.update_video(vid, status="queued", error="")
 
 
 @app.template_filter("ago")
@@ -305,16 +158,13 @@ def logout():
 @app.route("/")
 @login_required
 def index():
-    scan()
     tab = request.args.get("tab", "review")
-    with db() as con:
-        counts = dict(con.execute("SELECT status, COUNT(*) FROM videos GROUP BY status").fetchall())
-        if tab == "queue":
-            rows = con.execute("SELECT * FROM videos WHERE status IN ('queued','processing','failed')"
-                               " ORDER BY status='failed', updated").fetchall()
-        else:
-            rows = con.execute("SELECT * FROM videos WHERE status=? ORDER BY created DESC",
-                               (tab,)).fetchall()
+    counts = {r["status"]: r["n"] for r in store.q("SELECT status, COUNT(*) AS n FROM videos GROUP BY status")}
+    if tab == "queue":
+        rows = store.q("SELECT * FROM videos WHERE status IN ('queued','processing','failed')"
+                       " ORDER BY status='failed', updated")
+    else:
+        rows = store.q("SELECT * FROM videos WHERE status=%s ORDER BY created DESC", (tab,))
     tabs = [("review", "To review", counts.get("review", 0)),
             ("queue", "Queue", sum(counts.get(s, 0) for s in ("queued", "processing", "failed"))),
             ("new", "New downloads", counts.get("new", 0)),
@@ -327,43 +177,51 @@ def index():
 @login_required
 def video(vid):
     row = row_or_404(vid)
-    return render_template("video.html", v=row, statuses=STATUSES,
+    cfg = load_cfg()
+    cfg["pipeline"] = {**PIPELINE_DEFAULTS, **cfg.get("pipeline", {})}
+    return render_template("video.html", v=row, statuses=STATUSES, cfg=cfg,
+                           delete_originals=delete_originals_enabled(cfg),
+                           playable=bool(row["remote"] or local_file(row["output"]) or local_file(row["source"])),
+                           has_original=bool(local_file(row["source"])),
                            captions=json.loads(row["captions"] or "[]"),
                            censored=json.loads(row["censored"] or "[]"),
-                           overrides=json.loads(row["overrides"] or "{}"),
-                           cfg=load_cfg())
+                           overrides=json.loads(row["overrides"] or "{}"))
 
 
-def media_path(row, original=False):
-    p = row["source"] if original or not row["output"] else row["output"]
-    if not p or not (BASE / p).exists():
-        abort(404)
-    return BASE / p
+def mark_kept(row):
+    fields = {"kept": row["kept"] or time.time()}
+    if row["status"] == "review":
+        fields["status"] = "approved"
+    store.update_video(row["id"], **fields)  # the worker on the PC then deletes the original
 
 
 @app.route("/media/<int:vid>")
 @login_required
 def media(vid):
     row = row_or_404(vid)
-    path = media_path(row, original=request.args.get("original") == "1")
     name = f"{row['account']}_{Path(row['name']).stem}.mp4"
+    download = request.args.get("dl") == "1"
+    if request.args.get("original") == "1":
+        path = local_file(row["source"]) or abort(404)
+        return send_file(path, mimetype="video/mp4", conditional=True, max_age=0)
+    if download and (row["remote"] or row["output"]):
+        mark_kept(row)
+    if row["remote"]:
+        return redirect(store.signed_url(row["remote"], download=name if download else None))
+    path = local_file(row["output"]) or local_file(row["source"]) or abort(404)
     return send_file(path, mimetype="video/mp4", conditional=True, max_age=0,
-                     as_attachment=request.args.get("dl") == "1", download_name=name)
+                     as_attachment=download, download_name=name)
 
 
 @app.route("/thumb/<int:vid>")
 @login_required
 def thumb(vid):
     row = row_or_404(vid)
-    src = media_path(row)
-    CACHE_DIR.mkdir(exist_ok=True)
-    jpg = CACHE_DIR / f"{vid}_{row['version']}.jpg"
-    if not jpg.exists():
-        subprocess.run([pipeline.FFMPEG, "-v", "error", "-y", "-ss", "1", "-i", str(src), "-frames:v", "1",
-                        "-vf", "scale=360:-2", str(jpg)], capture_output=True)
-    if not jpg.exists():
+    if not row["thumb"]:
         abort(404)
-    return send_file(jpg, mimetype="image/jpeg", max_age=3600)
+    resp = redirect(store.signed_url(row["thumb"], expires=86400))
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
 
 
 @app.route("/api/v/<int:vid>")
@@ -372,9 +230,8 @@ def api_video(vid):
     row = row_or_404(vid)
     ahead = 0
     if row["status"] == "queued":
-        with db() as con:
-            ahead = con.execute("SELECT COUNT(*) FROM videos WHERE status IN ('queued','processing') AND updated<?",
-                                (row["updated"],)).fetchone()[0]
+        ahead = store.q("SELECT COUNT(*) AS n FROM videos WHERE status IN ('queued','processing') AND updated<%s",
+                        (row["updated"],), one=True)["n"]
     return jsonify(status=row["status"], version=row["version"], ahead=ahead, error=row["error"])
 
 
@@ -385,10 +242,10 @@ def process(vid):
     if row["status"] in ("queued", "processing"):
         flash("Already in the queue.")
     elif not row["source"]:
-        flash("The original download for this video isn't on disk, so it can't be processed again.")
+        flash("The original download for this video is gone, so it can't be processed again.")
     else:
         enqueue(vid)
-        flash("Added to the processing queue.")
+        flash("Added to the processing queue. It runs on your PC, so the PC needs to be on.")
     return redirect(url_for("video", vid=vid))
 
 
@@ -415,14 +272,14 @@ def send_back(vid):
     notes = row["notes"]
     if note:
         notes = (notes + "\n" if notes else "") + f"v{row['version']}: {note}"
-    update_video(vid, overrides=json.dumps(overrides), notes=notes)
+    store.update_video(vid, overrides=json.dumps(overrides), notes=notes)
     if not row["source"]:
-        flash("Saved, but the original download isn't on disk, so it can't be processed again.")
+        flash("Saved, but the original download is gone, so it can't be processed again.")
     elif row["status"] in ("queued", "processing"):
         flash("Saved. It's already in the queue; the new settings apply when it runs.")
     else:
         enqueue(vid)
-        flash("Sent back to the processing queue.")
+        flash("Sent back to the processing queue. It runs on your PC, so the PC needs to be on.")
     return redirect(url_for("video", vid=vid))
 
 
@@ -431,17 +288,27 @@ def send_back(vid):
 def set_status(vid):
     row = row_or_404(vid)
     new = request.form.get("status")
-    if new in ("approved", "posted", "review") and row["output"]:
-        update_video(vid, status=new)
+    if new in ("approved", "posted", "review") and (row["remote"] or row["output"]):
+        store.update_video(vid, status=new)
         flash({"approved": "Approved.", "posted": "Marked as posted.", "review": "Moved back to review."}[new])
-    return redirect(request.form.get("back") or url_for("video", vid=vid))
+    return redirect(url_for("video", vid=vid))
+
+
+@app.route("/v/<int:vid>/kept", methods=["POST"])
+@login_required
+def kept(vid):
+    """Called by the page after the share sheet succeeds."""
+    row = row_or_404(vid)
+    if row["remote"] or row["output"]:
+        mark_kept(row)
+    return jsonify(ok=True)
 
 
 @app.route("/v/<int:vid>/caption", methods=["POST"])
 @login_required
 def save_caption(vid):
     row_or_404(vid)
-    update_video(vid, ig_caption=request.form.get("ig_caption", "").strip())
+    store.update_video(vid, ig_caption=request.form.get("ig_caption", "").strip())
     flash("Caption saved.")
     return redirect(url_for("video", vid=vid))
 
@@ -455,12 +322,11 @@ def lan_ip():
         return "127.0.0.1"
 
 
-init_db()
-
 if __name__ == "__main__":
-    scan()
-    threading.Thread(target=worker, daemon=True).start()
-    restart_pending()
+    store.init()
+    if "--web-only" not in sys.argv:
+        import worker
+        threading.Thread(target=worker.run_forever, daemon=True).start()
     print(f"\n  InstaMonitor web app\n    On this PC:   http://localhost:{PORT}\n"
           f"    On your phone (same Wi-Fi):  http://{lan_ip()}:{PORT}\n")
     try:
