@@ -20,6 +20,7 @@ What it leaves alone:
 Standalone test:
     python censor.py path/to/video.mp4 source_account     # prints what it would cover
 """
+import heapq
 import json
 import logging
 import re
@@ -64,8 +65,16 @@ DEFAULTS = {
     "caption_mask": "",             # replacement text in captions; "" -> asterisks of same length
     "fuzzy": 0.85,                  # 0-1, how close OCR text must be to a term
     "logo_min_matches": 12,         # SIFT inliers needed to accept a logo hit
-    "sample_fps": 2,                # frames per second scanned for hits
-    "max_frames": 90,               # cap on scanned frames (long videos get sparser sampling)
+    # Frame sampling. OCR is slow (seconds per frame), so it is not run at a fixed rate.
+    # Instead every frame at scan_fps is compared cheaply, and OCR goes to the frames that
+    # differ most from the frames already scanned on either side of them, so something on
+    # screen for only a fraction of a second still gets read. Each hit's start and end are then
+    # narrowed down to one scan_fps frame.
+    "scan_fps": 10,                 # rate of the cheap change scan; also the timing precision
+    "ocr_per_second": 3,            # OCR budget per second of video for the first pass
+    "max_frames": 120,              # cap on that budget (long videos)
+    "max_gap": 1.0,                 # seconds; OCR at least this often even if nothing changes
+    "change_threshold": 6,          # 0-255; below this, frames count as the same picture
     "pad": 6,                       # pixels added around each hit
     "cover_avatars": True,          # also cover a round profile picture beside a matched name
     "credit_removal_allowed": [],   # accounts whose credit you have permission to remove
@@ -81,7 +90,11 @@ def settings(cfg):
 
 
 def terms_of(s):
-    return [t for t in s["words"] + s["brands"] if pipeline.norm(t)]
+    out = {}
+    for t in s["words"] + s["brands"]:   # a term listed as both word and brand counts once
+        if pipeline.norm(t):
+            out.setdefault(pipeline.norm(t), t)
+    return list(out.values())
 
 
 def credit_removal_allowed(cfg, account):
@@ -137,16 +150,71 @@ def duration(video):
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
 
 
-def sample(video, s, workdir):
-    """Return [(time_seconds, frame_path)] spread over the whole video, and the sample step."""
-    dur = duration(video) or 1.0
-    fps = min(float(s["sample_fps"]), s["max_frames"] / dur)
-    pattern = str(Path(workdir) / "c_%04d.png")
-    subprocess.run([pipeline.FFMPEG, "-v", "error", "-y", "-i", str(video), "-vf", f"fps={fps:.4f}",
-                    "-frames:v", str(int(s["max_frames"])), pattern], check=True)
-    frames = sorted(Path(workdir).glob("c_*.png"))
-    # ffmpeg's fps filter centres samples, so frame i sits at roughly (i + 0.5) / fps.
-    return [((i + 0.5) / fps, f) for i, f in enumerate(frames)], 1.0 / fps
+THUMB = 128     # side of the grey thumbnails used to compare frames
+GRID = 8        # thumbnails are compared cell by cell, so a small new watermark still counts
+
+
+def thumbnails(video, fps):
+    """Every frame at `fps` as a small grey square, as one (n, THUMB, THUMB) array."""
+    r = subprocess.run([pipeline.FFMPEG, "-v", "error", "-i", str(video), "-vf",
+                        f"fps={fps:.4f},scale={THUMB}:{THUMB},format=gray", "-f", "rawvideo", "-"],
+                       capture_output=True, check=True)
+    return np.frombuffer(r.stdout, np.uint8).reshape(-1, THUMB, THUMB)
+
+
+def change(a, b):
+    """How much two thumbnails differ: the mean pixel change in the most-changed grid cell."""
+    d = np.abs(a.astype(np.int16) - b.astype(np.int16))
+    c = THUMB // GRID
+    return float(d.reshape(GRID, c, GRID, c).mean(axis=(1, 3)).max())
+
+
+def choose_frames(thumbs, budget, floor_step, threshold):
+    """Pick which frame indexes to OCR.
+
+    Frames every `floor_step` come first, so no stretch goes unscanned. The rest of the budget
+    goes, one at a time, to the frame that differs most from the scanned frames on BOTH sides
+    of it - what a short-lived logo or caption looks like. Stops early once every remaining
+    frame matches a scanned neighbour (a still video costs little).
+    """
+    n = len(thumbs)
+    chosen = sorted(set(range(0, n, floor_step)) | {n - 1})
+    heap = []
+
+    def push(a, b):
+        if b - a < 2:
+            return
+        best, at = -1.0, None
+        for i in range(a + 1, b):
+            sc = min(change(thumbs[i], thumbs[a]), change(thumbs[i], thumbs[b]))
+            if sc > best:
+                best, at = sc, i
+        heapq.heappush(heap, (-best, at, a, b))
+
+    for a, b in zip(chosen, chosen[1:]):
+        push(a, b)
+    picked = set(chosen)
+    while heap and len(picked) < budget:
+        neg, i, a, b = heapq.heappop(heap)
+        if -neg < threshold:
+            break
+        picked.add(i)
+        push(a, i)
+        push(i, b)
+    return sorted(picked)
+
+
+def extract(video, fps, idxs, workdir, tag):
+    """Write the full-size frames with these indexes (at `fps`) to PNGs: {index: path}."""
+    idxs = sorted(set(idxs))
+    if not idxs:
+        return {}
+    pattern = str(Path(workdir) / f"{tag}_%05d.png")
+    pick = "+".join(f"eq(n,{i})" for i in idxs)
+    subprocess.run([pipeline.FFMPEG, "-v", "error", "-y", "-i", str(video), "-vf",
+                    f"fps={fps:.4f},select='{pick}'", "-fps_mode", "passthrough", pattern], check=True)
+    files = sorted(Path(workdir).glob(f"{tag}_*.png"))
+    return dict(zip(idxs, files))
 
 
 # ---------------------------------------------------------------- text hits
@@ -310,50 +378,64 @@ def find(video, account, cfg, workdir):
     if not terms and not logos:
         return []
     credits_kept = credit_terms(cfg, account)
-    frames, step = sample(video, s, workdir)
 
-    # Follow each hit from sample to sample as a track (same label, nearby, no long gap).
-    tracks = []
-    for t, f in frames:
-        items = pipeline.ocr_frame(f) if terms else []
-        texts, credits = text_hits(items, terms, credits_kept, s["fuzzy"])
-        logo_list = logo_hits(f, logos, s["logo_min_matches"])
-        # OCR often reads the name printed on a logo; the logo hit already covers it.
-        texts = [x for x in texts if not any(inside(x["box"], lg["box"]) for lg in logo_list)]
-        gray = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE) if texts and s["cover_avatars"] else None
-        for h in texts + logo_list:
-            if any(pipeline.overlaps(h["box"], c, pad=2) for c in credits):
-                log.info("Censor: skipped %r at %.1fs - it overlaps the source credit", h["label"], t)
-                continue
-            if gray is not None and h["kind"] == "text":
-                av = avatar_beside(gray, h["box"])
-                if av:
-                    h = dict(h, box=union(h["box"], av), avatar=True)
+    dur = duration(video) or 1.0
+    fps = min(float(s["scan_fps"]), 6000 / dur)          # cap the thumbnail count on long videos
+    thumbs = thumbnails(video, fps)
+    n = len(thumbs)
+    if not n:
+        return []
+    budget = max(2, min(int(s["max_frames"]), int(dur * float(s["ocr_per_second"]) + 0.999)))
+    floor_step = max(1, round(float(s["max_gap"]) * fps), -(-n // budget))
+    scanned = choose_frames(thumbs, budget, floor_step, float(s["change_threshold"]))
+    log.info("Censor: OCR on %d of %d frames (%.1fs video)", len(scanned), n, dur)
+
+    found = {i: detect_frame(f, i / fps, terms, credits_kept, logos, s)
+             for i, f in extract(video, fps, scanned, workdir, "c").items()}
+
+    # Follow each hit from scanned frame to the next scanned frame as a track (same label, nearby).
+    tracks, prev = [], None
+    for i in scanned:
+        for h in found.get(i, []):
             for tr in tracks:
-                lt, lb = tr["pts"][-1]
-                if tr["label"] == h["label"] and lt < t and t - lt <= step * 1.6 and near(lb, h["box"]):
-                    tr["pts"].append((t, h["box"]))
+                li, lb = tr["pts"][-1]
+                if li == prev and tr["label"] == h["label"] and near(lb, h["box"]):
+                    tr["pts"].append((i, h["box"]))
                     tr["avatar"] |= h.get("avatar", False)
                     break
             else:
-                tracks.append({"label": h["label"], "kind": h["kind"], "pts": [(t, h["box"])],
+                tracks.append({"label": h["label"], "kind": h["kind"], "pts": [(i, h["box"])],
                                "avatar": h.get("avatar", False)})
+        prev = i
 
-    # Turn each track into short timed boxes. Between two samples the box is the union of
-    # both positions, so a moving logo stays covered without blanking its whole path.
+    # Time each track from the thumbnails, without more OCR: it starts at the first frame after
+    # the last scanned frame without it where its box area changes, and ends the same way.
+    # Any mistake (e.g. motion behind the box) only makes the cover start earlier or end later.
     w, h = pipeline.video_size(video)
-    pad, lead = s["pad"], step * 0.75
+    for tr in tracks:
+        first, last = tr["pts"][0], tr["pts"][-1]
+        before = max((i for i in scanned if i < first[0]), default=None)
+        after = min((i for i in scanned if i > last[0]), default=None)
+        tr["start"] = 0.0 if before is None else appears(thumbs, before, first[0], first[1], w, h) / fps
+        tr["end"] = max(dur, last[0] / fps) if after is None else appears(thumbs, after, last[0], last[1], w, h) / fps
+
+    # Turn each track into short timed boxes. Between two frames the box is the union of
+    # both positions, so a moving logo stays covered without blanking its whole path.
+    # A track runs from the last frame without it to the first frame without it again.
+    pad = s["pad"]
     regions = []
     for tr in tracks:
-        pts = tr["pts"]
+        pts = [(i / fps, box) for i, box in tr["pts"]]
+        # One more scan frame each side: the source has frames between the scanned ones.
+        start, end = max(0.0, tr["start"] - 1 / fps), tr["end"] + 1 / fps
         head, tail = pts[0][1], pts[-1][1]
         if len(pts) > 1:
-            # Keep moving the box the way the object was moving before/after the first/last sample.
-            head = union(head, drift(pts[1], pts[0], lead))
-            tail = union(tail, drift(pts[-2], pts[-1], lead))
-        segs = [(max(0.0, pts[0][0] - lead), pts[0][0], head)]
+            # Keep moving the box the way the object was moving before/after the first/last frame.
+            head = union(head, drift(pts[1], pts[0], min(0.5, pts[0][0] - start)))
+            tail = union(tail, drift(pts[-2], pts[-1], min(0.5, end - pts[-1][0])))
+        segs = [(start, pts[0][0], head)]
         segs += [(a[0], b[0], union(a[1], b[1])) for a, b in zip(pts, pts[1:])]
-        segs.append((pts[-1][0], pts[-1][0] + lead, tail))
+        segs.append((pts[-1][0], end, tail))
         merged = []
         for start, end, box in segs:
             if merged and pipeline.iou(merged[-1]["box"], box) > 0.85:   # static: extend
@@ -367,6 +449,45 @@ def find(video, account, cfg, workdir):
         x0, y0, x1, y1 = r["box"]
         r["box"] = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
     return regions
+
+
+def appears(thumbs, without, with_, box, w, h, threshold=12):
+    """Frame index that bounds when `box` changes, going from frame `without` (no hit) towards
+    frame `with_` (hit). Returns the last frame, counting from `without`, whose box area still
+    looks like `without`; so covering from (or to) it hides every frame that shows the hit."""
+    x0, y0, x1, y1 = box
+    sx, sy = THUMB / w, THUMB / h
+    tx0, ty0 = max(0, int(x0 * sx) - 1), max(0, int(y0 * sy) - 1)
+    tx1, ty1 = min(THUMB, int(x1 * sx + 0.999) + 1), min(THUMB, int(y1 * sy + 0.999) + 1)
+    ref = thumbs[without, ty0:ty1, tx0:tx1].astype(np.int16)
+    step = 1 if with_ > without else -1
+    edge = without
+    for j in range(without + step, with_, step):
+        if np.abs(thumbs[j, ty0:ty1, tx0:tx1].astype(np.int16) - ref).mean() > threshold:
+            break
+        edge = j
+    return edge
+
+
+def detect_frame(f, t, terms, credits_kept, logos, s):
+    """Everything to cover in one frame: text and logo hits, minus protected credits."""
+    items = pipeline.ocr_frame(f) if terms else []
+    texts, credits = text_hits(items, terms, credits_kept, s["fuzzy"])
+    logo_list = logo_hits(f, logos, s["logo_min_matches"])
+    # OCR often reads the name printed on a logo; the logo hit already covers it.
+    texts = [x for x in texts if not any(inside(x["box"], lg["box"]) for lg in logo_list)]
+    gray = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE) if texts and s["cover_avatars"] else None
+    out = []
+    for h in texts + logo_list:
+        if any(pipeline.overlaps(h["box"], c, pad=2) for c in credits):
+            log.info("Censor: skipped %r at %.1fs - it overlaps the source credit", h["label"], t)
+            continue
+        if gray is not None and h["kind"] == "text":
+            av = avatar_beside(gray, h["box"])
+            if av:
+                h = dict(h, box=union(h["box"], av), avatar=True)
+        out.append(h)
+    return out
 
 
 def avatar_beside(gray, box):
